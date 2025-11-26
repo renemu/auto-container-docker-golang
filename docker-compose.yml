@@ -1,21 +1,29 @@
-version: '3.8'
+version: "3.8"
 
 services:
   waapi-manager:
+    image: waapi-manager:latest
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: waapi-manager
+    container_name: waapi-container-manager
     ports:
       - "8080:8080"
     volumes:
       # Mount Docker socket to communicate with Docker daemon
       - /var/run/docker.sock:/var/run/docker.sock
       # Mount data directory for WA containers
+      # Gunakan relative path ./data yang akan di-resolve menjadi absolute path oleh Docker Compose
       - ./data:/data
     environment:
       - DOCKER_HOST=unix:///var/run/docker.sock
       - DATA_DIR=/data
+      # Path dari host machine untuk volume binding (OPTIONAL)
+      # Aplikasi akan auto-detect dari volume mount
+      # Jika auto-detect gagal, set HOST_DATA_DIR secara manual:
+      # export HOST_DATA_DIR=/Users/macbookpro/Code/Golang/waapi_manager_container/data
+      # Pastikan directory project sudah di-share di Docker Desktop -> Settings -> Resources -> File Sharing
+      - HOST_DATA_DIR=${HOST_DATA_DIR:-}
     restart: unless-stopped
     networks:
       - waapi-network
@@ -23,4 +31,3 @@ services:
 networks:
   waapi-network:
     driver: bridge
-

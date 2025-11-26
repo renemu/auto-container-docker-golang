@@ -182,6 +182,82 @@ func getDataDirectory() (string, error) {
 	return absPath, nil
 }
 
+// getHostDataDirectory mendapatkan path data directory dari host machine
+// Ini diperlukan untuk volume binding saat membuat container dari dalam container
+// Mencoba auto-detect dari container mount, atau menggunakan HOST_DATA_DIR jika di-set
+func getHostDataDirectory() (string, error) {
+	// Cek HOST_DATA_DIR terlebih dahulu (path dari host machine) - manual override
+	hostDataDir := os.Getenv("HOST_DATA_DIR")
+	if hostDataDir != "" {
+		// Convert ke absolute path
+		absPath, err := filepath.Abs(hostDataDir)
+		if err != nil {
+			return "", fmt.Errorf("gagal mendapatkan absolute path dari HOST_DATA_DIR: %v", err)
+		}
+		return absPath, nil
+	}
+
+	// Auto-detect: Inspect container sendiri untuk mendapatkan mount point /data
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		return "", fmt.Errorf("gagal membuat docker client: %v", err)
+	}
+
+	ctx := context.Background()
+	
+	// Coba dapatkan container ID dari hostname atau environment variable
+	containerID := os.Getenv("HOSTNAME") // Docker set HOSTNAME ke container ID
+	if containerID == "" {
+		// Fallback: cari container dengan nama waapi-container-manager
+		allContainers, err := cli.ContainerList(ctx, container.ListOptions{
+			All: true,
+		})
+		if err == nil {
+			for _, c := range allContainers {
+				for _, name := range c.Names {
+					if name == "/waapi-container-manager" || name == "waapi-container-manager" {
+						containerID = c.ID
+						break
+					}
+				}
+				if containerID != "" {
+					break
+				}
+			}
+		}
+	}
+
+	if containerID != "" {
+		// Inspect container untuk mendapatkan mount information
+		info, err := cli.ContainerInspect(ctx, containerID)
+		if err == nil {
+			// Cari mount point untuk /data
+			for _, mount := range info.Mounts {
+				if mount.Destination == "/data" {
+					// Untuk bind mount, gunakan Source path
+					if mount.Type == "bind" && mount.Source != "" {
+						log.Printf("Auto-detect host data directory (bind mount): %s", mount.Source)
+						return mount.Source, nil
+					}
+					// Untuk named volume, kita tidak bisa gunakan karena tidak ada path host
+					// Tapi tetap log untuk debugging
+					if mount.Type == "volume" {
+						log.Printf("Warning: Volume /data menggunakan named volume '%s', tidak dapat auto-detect path host", mount.Name)
+					}
+				}
+			}
+		} else {
+			log.Printf("Warning: Gagal inspect container %s: %v", containerID, err)
+		}
+	}
+
+	// Jika auto-detect gagal, berikan error dengan instruksi
+	return "", fmt.Errorf("tidak dapat auto-detect host data directory. " +
+		"Silakan set environment variable HOST_DATA_DIR ke path absolut dari host machine " +
+		"yang sudah di-share di Docker Desktop -> Settings -> Resources -> File Sharing. " +
+		"Contoh: export HOST_DATA_DIR=/Users/yourname/path/to/waapi_manager_container/data")
+}
+
 // CreateWAContainer membuat container WA dengan phone dan name_subdomain
 func CreateWAContainer(phone, nameSubdomain string) (string, int, error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
@@ -191,16 +267,22 @@ func CreateWAContainer(phone, nameSubdomain string) (string, int, error) {
 
 	ctx := context.Background()
 
-	// Get data directory path
+	// Get data directory path untuk operasi file (dari dalam container)
 	dataDir, err := getDataDirectory()
 	if err != nil {
 		return "", 0, fmt.Errorf("gagal mendapatkan data directory: %v", err)
 	}
 
-	// Buat subdirectory untuk subdomain
+	// Buat subdirectory untuk subdomain (dari dalam container)
 	subdomainDir := filepath.Join(dataDir, nameSubdomain)
 	if err := os.MkdirAll(subdomainDir, 0755); err != nil {
 		return "", 0, fmt.Errorf("gagal membuat subdomain directory: %v", err)
+	}
+
+	// Get host data directory path untuk volume binding (dari host machine)
+	hostDataDir, err := getHostDataDirectory()
+	if err != nil {
+		return "", 0, fmt.Errorf("gagal mendapatkan host data directory: %v", err)
 	}
 
 	// Generate port random
@@ -218,14 +300,15 @@ func CreateWAContainer(phone, nameSubdomain string) (string, int, error) {
 	// Config container - menggunakan nameSubdomain sebagai container name
 	containerName := "waapi-" + nameSubdomain
 
-	// Volume binding: host path harus absolute dan sudah di-share oleh Docker Desktop
+	// Volume binding: gunakan host path untuk kompatibilitas dengan Docker Desktop
 	// Format: host_path:container_path
-	volumeBinding := fmt.Sprintf("%s:/data/%s", subdomainDir, nameSubdomain)
+	hostSubdomainDir := filepath.Join(hostDataDir, nameSubdomain)
+	volumeBinding := fmt.Sprintf("%s:/data/%s", hostSubdomainDir, nameSubdomain)
 
 	resp, err := cli.ContainerCreate(
 		ctx,
 		&container.Config{
-			Image: "waapi:latest",
+			Image: "waapi-manager:latest",
 			Env:   env,
 			ExposedPorts: map[nat.Port]struct{}{
 				"8080/tcp": {},
@@ -382,14 +465,21 @@ func UpdateWAContainer(nameSubdomain, newPhone, newSubdomain string) (string, in
 		hostPort = 8000 + rand.Intn(10000)
 	}
 
-	// Get data directory
+	// Get data directory untuk operasi file (dari dalam container)
 	dataDir, err := getDataDirectory()
 	if err != nil {
 		return "", 0, "", fmt.Errorf("gagal mendapatkan data directory: %v", err)
 	}
 
+	// Get host data directory untuk volume binding (dari host machine)
+	hostDataDir, err := getHostDataDirectory()
+	if err != nil {
+		return "", 0, "", fmt.Errorf("gagal mendapatkan host data directory: %v", err)
+	}
+
 	// Jika rename, buat directory baru
 	subdomainDir := filepath.Join(dataDir, subdomainToUse)
+	hostSubdomainDir := filepath.Join(hostDataDir, subdomainToUse)
 	if renameContainer {
 		// Buat directory baru untuk subdomain baru
 		if err := os.MkdirAll(subdomainDir, 0755); err != nil {
@@ -413,7 +503,8 @@ func UpdateWAContainer(nameSubdomain, newPhone, newSubdomain string) (string, in
 
 	// Container name
 	newContainerName := "waapi-" + subdomainToUse
-	volumeBinding := fmt.Sprintf("%s:/data/%s", subdomainDir, subdomainToUse)
+	// Gunakan host path untuk volume binding
+	volumeBinding := fmt.Sprintf("%s:/data/%s", hostSubdomainDir, subdomainToUse)
 
 	// Remove old container
 	if err := cli.ContainerRemove(ctx, containerInfo.ContainerID, container.RemoveOptions{}); err != nil {
@@ -424,7 +515,7 @@ func UpdateWAContainer(nameSubdomain, newPhone, newSubdomain string) (string, in
 	resp, err := cli.ContainerCreate(
 		ctx,
 		&container.Config{
-			Image: "waapi:latest",
+			Image: "waapi-manager:latest",
 			Env:   env,
 			ExposedPorts: map[nat.Port]struct{}{
 				"8080/tcp": {},

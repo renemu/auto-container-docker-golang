@@ -11,6 +11,7 @@ Service HTTP untuk mendaftarkan nomor WhatsApp dan membuat Docker container baru
 - ✅ Hapus container berdasarkan name_subdomain
 - ✅ Mendukung multiple container untuk nomor telepon yang sama (berdasarkan subdomain)
 - ✅ Auto-generate port untuk setiap container
+- ✅ **Auto-detect host path** untuk Docker Desktop (tidak perlu set HOST_DATA_DIR manual)
 - ✅ Volume mounting otomatis untuk data persistence
 - ✅ Response JSON yang informatif
 
@@ -70,7 +71,20 @@ docker run -d \
 
 ### Run dengan Docker Compose
 
+Aplikasi akan **otomatis mendeteksi** host path dari volume mount, sehingga tidak perlu konfigurasi tambahan:
+
 ```bash
+# Pastikan directory project sudah di-share di Docker Desktop (untuk macOS)
+# Docker Desktop → Settings → Resources → File Sharing
+# Tambahkan: /Users/yourname/path/to/waapi_manager_container
+
+docker-compose up -d
+```
+
+**Jika auto-detect gagal**, set `HOST_DATA_DIR` secara manual:
+
+```bash
+export HOST_DATA_DIR=/Users/yourname/path/to/waapi_manager_container/data
 docker-compose up -d
 ```
 
@@ -337,14 +351,18 @@ Aplikasi ini bekerja dengan cara:
 
 1. **Menerima request** dari client dengan format JSON
 2. **Validasi input** untuk memastikan `phone` dan `name_subdomain` terisi
-3. **Membuat Docker container** dengan konfigurasi:
+3. **Auto-detect host path** (untuk Docker Desktop):
+   - Inspect container sendiri untuk mendapatkan mount point `/data`
+   - Extract source path dari bind mount sebagai host path
+   - Fallback ke `HOST_DATA_DIR` environment variable jika auto-detect gagal
+4. **Membuat Docker container** dengan konfigurasi:
    - Container name: `waapi-{name_subdomain}`
    - Image: `waapi:latest`
    - Environment variables: `WA_PHONE`, `PORT`, `DB_PATH`, `SUBDOMAIN`
    - Port binding: random port (8000-17999) → 8080
-   - Volume: `/data/{name_subdomain}:/data/{name_subdomain}`
-4. **Start container** secara otomatis
-5. **Return response** dengan informasi container yang dibuat
+   - Volume: `{host_path}/{name_subdomain}:/data/{name_subdomain}` (menggunakan host path yang sudah di-detect)
+5. **Start container** secara otomatis
+6. **Return response** dengan informasi container yang dibuat
 
 ## ⚙️ Konfigurasi
 
@@ -352,10 +370,19 @@ Aplikasi ini bekerja dengan cara:
 
 Aplikasi menggunakan environment variable berikut:
 
-- **DATA_DIR** (optional): Path untuk menyimpan data container. Default: `./data`
+- **DATA_DIR** (optional): Path untuk menyimpan data container dari dalam container. Default: `./data`
   ```bash
   export DATA_DIR=/path/to/data/directory
   ```
+
+- **HOST_DATA_DIR** (optional): Path absolut dari host machine untuk volume binding. 
+  - **Auto-detect**: Aplikasi akan otomatis mendeteksi path dari volume mount container
+  - **Manual override**: Jika auto-detect gagal, set secara manual:
+    ```bash
+    export HOST_DATA_DIR=/Users/yourname/path/to/waapi_manager_container/data
+    ```
+  - Penting untuk Docker Desktop di macOS: Pastikan path sudah di-share di Docker Desktop → Settings → Resources → File Sharing
+
 - Server port: `8080` (dapat diubah di kode)
 
 ### Docker Container Configuration
@@ -419,40 +446,55 @@ Docker Desktop di macOS memerlukan directory yang akan di-mount harus di-share m
 
 **Solusi:**
 
-**Opsi 1: Share directory melalui Docker Desktop (Recommended)**
+**Opsi 1: Share directory project di Docker Desktop (Recommended)**
 
-1. Buka Docker Desktop
-2. Pergi ke **Settings** → **Resources** → **File Sharing**
-3. Tambahkan directory yang akan digunakan:
-   - Jika menggunakan default (`./data`), tambahkan directory project Anda
-   - Atau tambahkan directory custom jika menggunakan `DATA_DIR` environment variable
-4. Klik **Apply & Restart**
+Aplikasi memiliki **auto-detect feature** yang otomatis mendeteksi path host dari volume mount. Pastikan:
 
-**Opsi 2: Gunakan directory yang sudah di-share**
+1. Directory project sudah di-share di Docker Desktop:
+   - Buka Docker Desktop
+   - Pergi ke **Settings** → **Resources** → **File Sharing**
+   - Tambahkan directory project Anda (contoh: `/Users/macbookpro/Code/Golang/waapi_manager_container`)
+   - Klik **Apply & Restart**
+
+2. Aplikasi akan otomatis mendeteksi path host dari volume mount `./data:/data`
+
+3. Jika auto-detect gagal, set `HOST_DATA_DIR` secara manual:
+   ```bash
+   export HOST_DATA_DIR=/Users/macbookpro/Code/Golang/waapi_manager_container/data
+   docker-compose up -d
+   ```
+
+**Opsi 2: Manual override dengan HOST_DATA_DIR**
+
+Jika auto-detect tidak bekerja, set environment variable secara eksplisit:
+
+```bash
+# Set HOST_DATA_DIR sebelum menjalankan docker-compose
+export HOST_DATA_DIR=/Users/macbookpro/Code/Golang/waapi_manager_container/data
+docker-compose up -d
+```
+
+Atau tambahkan ke `docker-compose.yml`:
+
+```yaml
+environment:
+  - HOST_DATA_DIR=/Users/macbookpro/Code/Golang/waapi_manager_container/data
+```
+
+**Opsi 3: Gunakan directory yang sudah di-share default**
 Directory berikut biasanya sudah di-share secara default:
 
 - `/Users` (home directory)
 - `/tmp`
 - `/private`
 
-Gunakan environment variable untuk menentukan path:
-
 ```bash
-export DATA_DIR=/Users/$(whoami)/waapi-data
-mkdir -p $DATA_DIR
-./waapi_manager
+export HOST_DATA_DIR=/Users/$(whoami)/waapi-data
+mkdir -p $HOST_DATA_DIR
+docker-compose up -d
 ```
 
-Atau jika menggunakan Docker Compose, tambahkan di `docker-compose.yml`:
-
-```yaml
-environment:
-  - DATA_DIR=/Users/yourusername/waapi-data
-volumes:
-  - /Users/yourusername/waapi-data:/data
-```
-
-**Opsi 3: Jalankan tanpa Docker (untuk testing)**
+**Opsi 4: Jalankan tanpa Docker (untuk testing)**
 Jika menjalankan aplikasi langsung (tidak dalam container), path relatif `./data` akan bekerja:
 
 ```bash
@@ -461,6 +503,11 @@ cd /path/to/waapi_manager_container
 mkdir -p data
 go run container_manager.go
 ```
+
+**Catatan:**
+- Auto-detect hanya bekerja dengan bind mount, bukan named volume
+- Auto-detect menggunakan container inspection untuk mendapatkan mount source path
+- Jika menggunakan named volume, set `HOST_DATA_DIR` secara manual
 
 ### Error: "port already in use"
 
