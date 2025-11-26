@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  waapi-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: waapi-manager
+    ports:
+      - "8080:8080"
+    volumes:
+      # Mount Docker socket to communicate with Docker daemon
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Mount data directory for WA containers
+      - ./data:/data
+    environment:
+      - DOCKER_HOST=unix:///var/run/docker.sock
+      - DATA_DIR=/data
+    restart: unless-stopped
+    networks:
+      - waapi-network
+
+networks:
+  waapi-network:
+    driver: bridge
+
